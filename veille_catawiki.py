@@ -1,10 +1,10 @@
-# veille_catawiki.py — marque + un mot, sans quartz ni manuel, pays lu hors traductions, diagnostic
+# veille_catawiki.py — prix et statut pro lus sur la fiche du lot, sans quartz ni manuel
 import json, os, re, smtplib, time, random, unicodedata
 from email.message import EmailMessage
 from pathlib import Path
 from curl_cffi import requests
 
-DIAGNOSTIC = True   # True = affiche la structure d'un lot dans le journal (remettre False ensuite)
+DIAGNOSTIC = True   # True = détaille un lot dans le journal (remettre False ensuite)
 
 MOTS_EXCLUS = ["pièces", "parts", "bracelet seul", "boîte seule", "quartz", "quarz",
                "redial", "refinished", "repainted", "cadran refait", "repeint"]
@@ -37,7 +37,7 @@ NOMS_PAYS = {  # au cas où Catawiki donne le nom du pays au lieu du code
     "united arab emirates": "AE", "emirats arabes unis": "AE", "thailand": "TH",
     "thailande": "TH", "south korea": "KR", "coree du sud": "KR", "taiwan": "TW"}
 GARDER_PAYS_INCONNU = True   # False = on jette les lots dont le pays n'est pas trouvé
-MAX_FICHES = 40              # fiches lots ouvertes max par passage
+MAX_FICHES = 60              # fiches lots ouvertes max par passage (le reste attend le lendemain)
 
 RECHERCHES = []
 for ligne in Path("recherches.txt").read_text(encoding="utf-8").splitlines():
@@ -65,7 +65,7 @@ def sans_traductions(obj):
 def donnees(url):
     rep = requests.get(url, impersonate="chrome", timeout=30)
     m = NEXT.search(rep.text)
-    return rep.status_code, (sans_traductions(json.loads(m.group(1))) if m else None)
+    return rep.status_code, (sans_traductions(json.loads(m.group(1))) if m else None), rep.text
 
 def trouver_lots(obj, acc):
     if isinstance(obj, dict):
@@ -93,38 +93,6 @@ def titre_correspond(titre, mots_cles):
         return False
     return not autres or any(m in t for m in autres)
 
-def nombre(v):
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, (int, float)):
-        return v
-    if isinstance(v, dict):
-        for c in ("EUR", "eur", "amount", "value"):
-            n = nombre(v.get(c))
-            if n is not None:
-                return n
-    return None
-
-CLES_PRIX = ("currentbid", "highestbid", "bidamount", "currentprice", "price", "amount")
-IGNORES = ("ship", "fee", "estimate", "reserve")
-
-def prix_du_lot(obj, prof=0):
-    if not isinstance(obj, dict) or prof > 4:
-        return None
-    for cle in CLES_PRIX:
-        for k, v in obj.items():
-            kl = k.lower().replace("_", "")
-            if cle in kl and not any(x in kl for x in IGNORES):
-                n = nombre(v)
-                if n is not None:
-                    return int(n)
-    for k, v in obj.items():
-        if isinstance(v, dict) and not any(x in k.lower() for x in IGNORES):
-            p = prix_du_lot(v, prof + 1)
-            if p is not None:
-                return p
-    return None
-
 def code_valide(v):
     # N'accepte qu'un vrai code pays (2 lettres) ou un nom de pays connu
     if not isinstance(v, str) or "%" in v:
@@ -134,10 +102,13 @@ def code_valide(v):
         return v.upper()
     return NOMS_PAYS.get(norm(v))
 
+CLES_LIEU = ("country", "location", "origin", "shipsfrom", "shipfrom")
+
 def code_pays(obj):
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if "country" in k.lower():
+            kl = k.lower().replace("_", "")
+            if any(c in kl for c in CLES_LIEU):
                 c = code_valide(v)
                 if c:
                     return c
@@ -180,50 +151,15 @@ def pays_vendeur(obj):
                 return c
     return None
 
-def _pro_dans(obj):
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            kl = k.lower().replace("_", "")
-            if kl in ("ispro", "pro", "isprofessional", "professional", "isbusiness", "business") \
-                    and isinstance(v, bool):
-                return v
-            if kl in ("type", "sellertype", "accounttype") and isinstance(v, str):
-                vl = v.lower()
-                if vl.startswith("pro") or "business" in vl or "company" in vl:
-                    return True
-                if "private" in vl or "consumer" in vl or "individual" in vl:
-                    return False
-        for v in obj.values():
-            r = _pro_dans(v)
-            if r is not None:
-                return r
-    elif isinstance(obj, list):
-        for v in obj:
-            r = _pro_dans(v)
-            if r is not None:
-                return r
-    return None
-
-def statut_pro(obj):
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            kl = k.lower().replace("_", "")
-            if "seller" in kl and "pro" in kl and isinstance(v, bool):
-                return v
-            if ("seller" in kl or "shop" in kl) and isinstance(v, (dict, list)):
-                r = _pro_dans(v)
-                if r is not None:
-                    return r
-        for v in obj.values():
-            r = statut_pro(v)
-            if r is not None:
-                return r
-    elif isinstance(obj, list):
-        for v in obj:
-            r = statut_pro(v)
-            if r is not None:
-                return r
-    return None
+def infos_fiche(fiche):
+    # Emplacements trouvés grâce au diagnostic du 6 décembre
+    pp = ((fiche or {}).get("props") or {}).get("pageProps") or {}
+    bloc = pp.get("biddingBlockResponse") or {}
+    prix = bloc.get("localizedCurrentBidAmount") or bloc.get("localizedStartBidAmount")
+    prix = int(prix) if isinstance(prix, (int, float)) and not isinstance(prix, bool) else None
+    vendeur = (pp.get("lotDetailsData") or {}).get("sellerInfo") or {}
+    pro = vendeur.get("isPro") if isinstance(vendeur.get("isPro"), bool) else None
+    return prix, pays_vendeur(pp), pro
 
 def lot_autorise(pays, pro):
     if pays in PAYS_EXCLUS:
@@ -234,43 +170,21 @@ def lot_autorise(pays, pro):
         return True
     return pro is True   # hors UE : seulement les pros
 
-MOTS_DIAG = ("seller", "shop", "country", "bid", "price", "amount", "ship",
-             "professional", "business", "ispro", "currency", "estimate")
-
-def sonder_prix(lid):
-    for chemin in (f"/buyer/api/v3/bidding/lots?ids={lid}",
-                   f"/buyer/api/v3/bidding/lots?lot_ids={lid}",
-                   f"/buyer/api/v3/lots/{lid}/bids"):
-        try:
-            rep = requests.get("https://www.catawiki.com" + chemin, impersonate="chrome",
-                               timeout=30, headers={"Accept": "application/json"})
-            print(f"DIAG API {chemin} -> {rep.status_code} {rep.text[:300]!r}")
-        except Exception as e:
-            print(f"DIAG API {chemin} -> erreur {e}")
-
-def chemins(obj, prefixe="", out=None, prof=0):
-    if out is None:
-        out = []
-    if prof > 14:
-        return out
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if len(out) >= 150:
-                break
-            p = f"{prefixe}.{k}" if prefixe else str(k)
-            if not isinstance(v, (dict, list)) and any(m in str(k).lower() for m in MOTS_DIAG):
-                texte = str(v)
-                if "%{" not in texte and not (" " in texte and len(texte) > 25):
-                    out.append(f"DIAG {p} = {texte[:60]}")
-            chemins(v, p, out, prof + 1)
-    elif isinstance(obj, list):
-        for i, v in enumerate(obj[:2]):
-            chemins(v, f"{prefixe}[{i}]", out, prof + 1)
-    return out
+def diagnostic(lot, lid):
+    print("DIAG RECHERCHE titre=" + repr(lot.get("title")) + " sous-titre=" + repr(lot.get("subtitle")))
+    _, fiche, page = donnees(f"https://www.catawiki.com/fr/l/{lid}")
+    pp = ((fiche or {}).get("props") or {}).get("pageProps") or {}
+    ldd = pp.get("lotDetailsData") or {}
+    print("DIAG VENDEUR " + json.dumps(ldd.get("sellerInfo"), ensure_ascii=False)[:800])
+    print("DIAG CLES pageProps : " + ", ".join(list(pp.keys())[:60]))
+    print("DIAG CLES lotDetailsData : " + ", ".join(list(ldd.keys())[:80]))
+    for extrait in re.findall(r"(?i)(?:envoy|exp[ée]di)\S*\s+depuis.{0,120}", page)[:3]:
+        print("DIAG PAGE " + extrait)
+    print(f"DIAG LU prix/pays/pro = {infos_fiche(fiche)}")
 
 nouveaux, fiches, diag_fait = [], 0, not DIAGNOSTIC
 for r in RECHERCHES:
-    code, data = donnees("https://www.catawiki.com/fr/s?q=" + r["mots_cles"].replace(" ", "+"))
+    code, data, _ = donnees("https://www.catawiki.com/fr/s?q=" + r["mots_cles"].replace(" ", "+"))
     if not data:
         print(f"[{r['mots_cles']}] code {code} — pas de données")
         continue
@@ -283,40 +197,30 @@ for r in RECHERCHES:
             continue
         if any(norm(x) in norm(titre) for x in MOTS_EXCLUS):
             continue
-        sous_titre = norm(lot.get("subtitle") or "")
-        if any(x in sous_titre for x in MOUVEMENTS_EXCLUS):
+        if any(x in norm(lot.get("subtitle") or "") for x in MOUVEMENTS_EXCLUS):
             continue
         if not diag_fait:
             diag_fait = True
-            print("DIAG RECHERCHE " + json.dumps(lot, ensure_ascii=False)[:1500])
-            _, fiche_diag = donnees(f"https://www.catawiki.com/fr/l/{lid}")
-            for ligne_diag in chemins(fiche_diag or {}):
-                print(ligne_diag)
-            print(f"DIAG LU prix={prix_du_lot(lot)} "
-                  f"pays={pays_vendeur(lot) or pays_vendeur(fiche_diag or {})} "
-                  f"pro={statut_pro(lot) if statut_pro(lot) is not None else statut_pro(fiche_diag or {})}")
-            sonder_prix(lid)
+            diagnostic(lot, lid)
         if lid in vus:
             continue
         retenus += 1
-        p = prix_du_lot(lot)
-        if p is not None and p > r["budget_max"]:
+        if fiches >= MAX_FICHES:
+            continue  # sera vu au prochain passage
+        fiches += 1
+        time.sleep(random.uniform(2, 4))
+        _, fiche, _ = donnees(f"https://www.catawiki.com/fr/l/{lid}")
+        if not fiche:
             continue
-        pays, pro = pays_vendeur(lot), statut_pro(lot)
-        if pays is None or (pays not in PAYS_UE and pro is None):
-            if fiches >= MAX_FICHES:
-                continue  # vérifié au prochain passage
-            fiches += 1
-            time.sleep(random.uniform(2, 4))
-            _, fiche = donnees(f"https://www.catawiki.com/fr/l/{lid}")
-            if fiche:
-                pays = pays or pays_vendeur(fiche)
-                pro = pro if pro is not None else statut_pro(fiche)
+        prix, pays, pro = infos_fiche(fiche)
         vus.add(lid)
+        if prix is not None and prix > r["budget_max"]:
+            print(f"   lot {lid} — offre {prix} € > budget {r['budget_max']} € — exclu")
+            continue
         ok = lot_autorise(pays, pro)
-        print(f"   lot {lid} — prix: {p} — pays: {pays} — pro: {pro} — {'GARDÉ' if ok else 'exclu'}")
+        print(f"   lot {lid} — offre: {prix} — pays: {pays} — pro: {pro} — {'GARDÉ' if ok else 'exclu'}")
         if ok:
-            nouveaux.append((lid, titre, p, pays, pro))
+            nouveaux.append((lid, titre, prix, pays, pro, r["budget_max"]))
     print(f"[{r['mots_cles']}] code {code} — {len(lots)} objets, {retenus} nouveaux au bon titre")
     time.sleep(random.uniform(5, 15))
 
@@ -326,9 +230,10 @@ if nouveaux:
     msg["Subject"] = f"Catawiki : {len(nouveaux)} nouveau(x) lot(s)"
     msg["From"] = msg["To"] = EMAIL
     msg.set_content("\n\n".join(
-        f"{t}\nOffre : {p if p is not None else '?'} € — Vendeur : {pays or '?'}"
-        f"{' (pro)' if pro else ''}\nhttps://www.catawiki.com/fr/l/{i}"
-        for i, t, p, pays, pro in nouveaux))
+        f"{t}\nOffre actuelle : {p if p is not None else '?'} € (ton plafond : {b} €)"
+        f" — Vendeur : {'pro' if pro else 'particulier' if pro is False else '?'}"
+        f"{', ' + pays if pays else ''}\nhttps://www.catawiki.com/fr/l/{i}"
+        for i, t, p, pays, pro, b in nouveaux))
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as s:
         s.login(EMAIL, MDP)
         s.send_message(msg)
