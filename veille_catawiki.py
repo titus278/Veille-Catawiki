@@ -1,4 +1,4 @@
-# veille_catawiki.py — marque + un mot dans le titre, pays et prix fiabilisés, diagnostic
+# veille_catawiki.py — marque + un mot, sans quartz ni manuel, pays lu hors traductions, diagnostic
 import json, os, re, smtplib, time, random, unicodedata
 from email.message import EmailMessage
 from pathlib import Path
@@ -9,11 +9,33 @@ DIAGNOSTIC = True   # True = affiche la structure d'un lot dans le journal (reme
 MOTS_EXCLUS = ["pièces", "parts", "bracelet seul", "boîte seule", "quartz", "quarz",
                "redial", "refinished", "repainted", "cadran refait", "repeint"]
 MOTS_GENERIQUES = {"vintage", "automatic", "automatique", "auto"}  # pas exigés dans le titre
+# Mouvements exclus, lus dans le sous-titre Catawiki (ex. « Automatique - Acier inoxydable »)
+MOUVEMENTS_EXCLUS = ("quartz", "quarz", "manuel", "manual", "handaufzug", "manuale")
 
 PAYS_UE = {"AT","BE","BG","HR","CY","CZ","DK","EE","FI","FR","DE","GR","HU","IE",
-           "IT","LV","LT","LU","MT","NL","PL","PT","RO","SK","SI","ES","SE"}
+           "IT","LV","LT","LU","MT","NL","PL","PT","RO","SK","SI","ES","SE","MC"}
 PAYS_EXCLUS = {"TR"}
-NOMS_TURQUIE = {"turkey", "turkiye", "turquie"}
+NOMS_PAYS = {  # au cas où Catawiki donne le nom du pays au lieu du code
+    "france": "FR", "germany": "DE", "allemagne": "DE", "deutschland": "DE", "italy": "IT",
+    "italie": "IT", "italia": "IT", "spain": "ES", "espagne": "ES", "espana": "ES",
+    "netherlands": "NL", "pays-bas": "NL", "nederland": "NL", "belgium": "BE", "belgique": "BE",
+    "austria": "AT", "autriche": "AT", "osterreich": "AT", "portugal": "PT", "ireland": "IE",
+    "irlande": "IE", "luxembourg": "LU", "greece": "GR", "grece": "GR", "poland": "PL",
+    "pologne": "PL", "czech republic": "CZ", "czechia": "CZ", "tchequie": "CZ",
+    "republique tcheque": "CZ", "slovakia": "SK", "slovaquie": "SK", "slovenia": "SI",
+    "slovenie": "SI", "hungary": "HU", "hongrie": "HU", "romania": "RO", "roumanie": "RO",
+    "bulgaria": "BG", "bulgarie": "BG", "croatia": "HR", "croatie": "HR", "denmark": "DK",
+    "danemark": "DK", "sweden": "SE", "suede": "SE", "finland": "FI", "finlande": "FI",
+    "estonia": "EE", "estonie": "EE", "latvia": "LV", "lettonie": "LV", "lithuania": "LT",
+    "lituanie": "LT", "malta": "MT", "malte": "MT", "cyprus": "CY", "chypre": "CY",
+    "monaco": "MC", "turkey": "TR", "turkiye": "TR", "turquie": "TR", "japan": "JP",
+    "japon": "JP", "united states": "US", "etats-unis": "US", "usa": "US",
+    "united kingdom": "GB", "royaume-uni": "GB", "switzerland": "CH", "suisse": "CH",
+    "hong kong": "HK", "china": "CN", "chine": "CN", "israel": "IL", "ukraine": "UA",
+    "serbia": "RS", "serbie": "RS", "norway": "NO", "norvege": "NO", "singapore": "SG",
+    "singapour": "SG", "canada": "CA", "australia": "AU", "australie": "AU",
+    "united arab emirates": "AE", "emirats arabes unis": "AE", "thailand": "TH",
+    "thailande": "TH", "south korea": "KR", "coree du sud": "KR", "taiwan": "TW"}
 GARDER_PAYS_INCONNU = True   # False = on jette les lots dont le pays n'est pas trouvé
 MAX_FICHES = 40              # fiches lots ouvertes max par passage
 
@@ -32,10 +54,18 @@ NEXT = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 def norm(t):
     return unicodedata.normalize("NFKD", str(t)).encode("ascii", "ignore").decode().lower()
 
+def sans_traductions(obj):
+    # Retire les textes de l'interface du site (source des faux « Envoyé depuis %{country_code} »)
+    if isinstance(obj, dict):
+        return {k: sans_traductions(v) for k, v in obj.items() if "i18n" not in str(k).lower()}
+    if isinstance(obj, list):
+        return [sans_traductions(v) for v in obj]
+    return obj
+
 def donnees(url):
     rep = requests.get(url, impersonate="chrome", timeout=30)
     m = NEXT.search(rep.text)
-    return rep.status_code, (json.loads(m.group(1)) if m else None)
+    return rep.status_code, (sans_traductions(json.loads(m.group(1))) if m else None)
 
 def trouver_lots(obj, acc):
     if isinstance(obj, dict):
@@ -96,15 +126,13 @@ def prix_du_lot(obj, prof=0):
     return None
 
 def code_valide(v):
-    # N'accepte qu'un vrai code pays (2 lettres) ; ignore les textes du site
+    # N'accepte qu'un vrai code pays (2 lettres) ou un nom de pays connu
     if not isinstance(v, str) or "%" in v:
         return None
     v = v.strip()
     if re.fullmatch(r"[A-Za-z]{2}", v):
         return v.upper()
-    if norm(v) in NOMS_TURQUIE:
-        return "TR"
-    return None
+    return NOMS_PAYS.get(norm(v))
 
 def code_pays(obj):
     if isinstance(obj, dict):
@@ -114,7 +142,7 @@ def code_pays(obj):
                 if c:
                     return c
                 if isinstance(v, dict):
-                    for cc in ("code", "isoCode", "iso", "shortCode", "countryCode"):
+                    for cc in ("code", "isoCode", "iso", "shortCode", "countryCode", "name", "label"):
                         c = code_valide(v.get(cc))
                         if c:
                             return c
@@ -207,7 +235,18 @@ def lot_autorise(pays, pro):
     return pro is True   # hors UE : seulement les pros
 
 MOTS_DIAG = ("seller", "shop", "country", "bid", "price", "amount", "ship",
-             "professional", "business", "ispro", "currency")
+             "professional", "business", "ispro", "currency", "estimate")
+
+def sonder_prix(lid):
+    for chemin in (f"/buyer/api/v3/bidding/lots?ids={lid}",
+                   f"/buyer/api/v3/bidding/lots?lot_ids={lid}",
+                   f"/buyer/api/v3/lots/{lid}/bids"):
+        try:
+            rep = requests.get("https://www.catawiki.com" + chemin, impersonate="chrome",
+                               timeout=30, headers={"Accept": "application/json"})
+            print(f"DIAG API {chemin} -> {rep.status_code} {rep.text[:300]!r}")
+        except Exception as e:
+            print(f"DIAG API {chemin} -> erreur {e}")
 
 def chemins(obj, prefixe="", out=None, prof=0):
     if out is None:
@@ -216,7 +255,7 @@ def chemins(obj, prefixe="", out=None, prof=0):
         return out
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if len(out) >= 120:
+            if len(out) >= 150:
                 break
             p = f"{prefixe}.{k}" if prefixe else str(k)
             if not isinstance(v, (dict, list)) and any(m in str(k).lower() for m in MOTS_DIAG):
@@ -244,6 +283,9 @@ for r in RECHERCHES:
             continue
         if any(norm(x) in norm(titre) for x in MOTS_EXCLUS):
             continue
+        sous_titre = norm(lot.get("subtitle") or "")
+        if any(x in sous_titre for x in MOUVEMENTS_EXCLUS):
+            continue
         if not diag_fait:
             diag_fait = True
             print("DIAG RECHERCHE " + json.dumps(lot, ensure_ascii=False)[:1500])
@@ -252,7 +294,8 @@ for r in RECHERCHES:
                 print(ligne_diag)
             print(f"DIAG LU prix={prix_du_lot(lot)} "
                   f"pays={pays_vendeur(lot) or pays_vendeur(fiche_diag or {})} "
-                  f"pro={statut_pro(lot)}")
+                  f"pro={statut_pro(lot) if statut_pro(lot) is not None else statut_pro(fiche_diag or {})}")
+            sonder_prix(lid)
         if lid in vus:
             continue
         retenus += 1
