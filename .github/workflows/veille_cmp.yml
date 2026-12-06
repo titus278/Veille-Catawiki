@@ -1,0 +1,27 @@
+name: Veille Credit Municipal
+on:
+  schedule:
+    - cron: "0 5 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  veille:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install curl_cffi
+      - run: python -u veille_cmp.py
+        env:
+          EMAIL: ${{ secrets.EMAIL }}
+          EMAIL_MDP_APPLI: ${{ secrets.EMAIL_MDP_APPLI }}
+      - run: |
+          git config user.name "robot"
+          git config user.email "robot@users.noreply.github.com"
+          git add cmp_deja_vus.json || true
+          git commit -m "cmp lots vus" || true
+          git pull --rebase || true
+          git push || true
