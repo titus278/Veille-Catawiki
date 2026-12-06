@@ -1,4 +1,4 @@
-# veille_cmp.py — toutes les montres des prochaines ventes du Crédit Municipal de Paris
+# veille_cmp.py — toutes les montres des prochaines ventes du Crédit Municipal de Paris (v2)
 import json, os, re, smtplib, time, random, unicodedata, html as htmlmod
 from datetime import date
 from email.message import EmailMessage
@@ -18,6 +18,11 @@ PAS_MONTRE = ("bague", "collier", "bracelet", "boucle", "pendentif", "broche", "
               "chaine", "lot-dor", "lot-d-or", "nul", "parure", "demi-parure", "medaille",
               "piece", "epingle", "gourmette", "solitaire", "sautoir", "clip", "chevaliere",
               "croix", "diamant", "perle", "lingot", "jonc", "boutons", "stylo", "briquet")
+
+# Accessoires de montre (pas des montres) reconnus dans l'adresse du lot
+ACCESSOIRES = ("chaine-de-montre", "chaine-montre", "bracelet-de-montre", "chatelaine")
+TYPES_VENTE = ("LOTS D'OR", "BIJOUX", "HORLOGERIE", "JOAILLERIE", "ART DE LA TABLE",
+               "VENTE D'EXCEPTION", "MONTRES", "OBJETS D'ART", "TABLEAUX", "VINS", "MODE")
 
 JOURS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
 MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
@@ -57,12 +62,27 @@ def date_vente(sid):
 def date_fr(d):
     return f"{JOURS[d.weekday()]} {d.day} {MOIS[d.month - 1]} {d.year}"
 
+def balise(h, nom):
+    m = re.search(r"(?is)<%s[^>]*>(.*?)</%s>" % (nom, nom), h)
+    return sans_suffixe(texte(m.group(1)).replace("\n", " ")) if m else ""
+
+def infos_calendrier(accueil, sid):
+    # Type de vente et heure, lus dans le bloc du calendrier qui précède le dernier lien de la vente
+    liens = [(m.start(), m.group(1)) for m in re.finditer(r"/catalogue-des-ventes/(\d{9})/", accueil)]
+    positions = [p for p, s in liens if s == sid]
+    if not positions:
+        return "", ""
+    debut = max([p for p, s in liens if s != sid and p < positions[0]], default=0)
+    bloc = texte(accueil[debut:positions[-1]]).replace("’", "'").upper()
+    types = re.findall("|".join(re.escape(t) for t in TYPES_VENTE), bloc)
+    heures = re.findall(r"\b\d{1,2}H\d{2}\b", bloc)
+    if DIAGNOSTIC:
+        print(f"DIAG CALENDRIER {sid} : …{bloc[-200:]!r}")
+    return (types[-1] if types else ""), (heures[-1].lower() if heures else "")
+
 def lire_lot(h, slug):
     t = texte(h)
-    titre = sans_suffixe(meta(h, "og:title"))
-    if not titre:
-        m = re.search(r"(?is)<h1[^>]*>(.*?)</h1>", h)
-        titre = texte(m.group(1)) if m else slug
+    titre = sans_suffixe(meta(h, "og:title")) or balise(h, "h1") or balise(h, "title") or slug
     m = re.search(r"Lot\s*n°\s*(\d+(?:\s*(?:bis|ter))?)", t, re.I)
     numero = m.group(1).strip() if m else "?"
     m = re.search(r"Estimation\s*:?\s*([\d .]+)\s*€?\s*/\s*([\d .]+)\s*€", t)
@@ -96,10 +116,9 @@ for sid in ventes:
     url_vente = BASE + sid + "/"
     code, page1 = charger(url_vente)
     t1 = texte(page1)
-    nom_vente = sans_suffixe(meta(page1, "og:title")) or "Vente"
-    m = re.search(r"(?i)(lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\s+\d{1,2}\s+\S+"
-                  r"\s+\d{4}\s+à\s+\d{1,2}h\d{0,2}", t1)
-    quand = m.group(0) if m else date_fr(date_vente(sid))
+    type_vente, heure = infos_calendrier(accueil, sid)
+    nom_vente = type_vente or sans_suffixe(meta(page1, "og:title")) or balise(page1, "h1") or "Vente"
+    quand = date_fr(date_vente(sid)) + (f" à {heure}" if heure else "")
     lignes = t1.splitlines()
     expo = next((" ".join(lignes[i:i + 2])[:250] for i, l in enumerate(lignes) if "xposition" in l), "")
     m = re.search(r"Page\s+\d+\s+sur\s+(\d+)", t1)
@@ -122,7 +141,7 @@ for sid in ventes:
         url_lot = url_vente + s + "/"
         if cache.get(url_lot) in ("autre", "envoyé"):
             continue
-        if "montre" not in s and s.startswith(PAS_MONTRE):
+        if s.startswith(ACCESSOIRES) or ("montre" not in s and s.startswith(PAS_MONTRE)):
             cache[url_lot] = "autre"
             continue
         time.sleep(random.uniform(1, 2.5))
@@ -131,13 +150,14 @@ for sid in ventes:
             print(f"   {s} — code {c}")
             continue
         lot = lire_lot(h, s)
-        if not diag_fait:
-            diag_fait = True
-            print(f"DIAG lot {s} : titre={lot['titre']!r} n°={lot['numero']} "
-                  f"estimation={lot['estimation']} description={lot['description'][:200]!r}")
         if "montre" in s or re.search(r"\bmontres?\b", norm(lot["titre"] + " " + lot["description"])):
             lot["url"] = url_lot
             montres.append(lot)
+            print(f"   montre : lot {lot['numero']} — {lot['titre']} — {lot['estimation']}")
+            if not diag_fait:
+                diag_fait = True
+                print(f"DIAG lot {s} : titre={lot['titre']!r} n°={lot['numero']} "
+                      f"estimation={lot['estimation']} description={lot['description'][:200]!r}")
         else:
             cache[url_lot] = "autre"
 
