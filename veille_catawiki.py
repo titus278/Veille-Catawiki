@@ -1,5 +1,6 @@
-# veille_catawiki.py — prix et statut pro lus sur la fiche du lot, sans quartz ni manuel
-import json, os, re, smtplib, time, random, unicodedata
+# veille_catawiki.py — prix et statut pro lus sur la fiche du lot, sans quartz ni manuel (+ fiches pour l'agent Claude)
+import json, os, re, smtplib, time, random, unicodedata, html as htmlmod
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from curl_cffi import requests
@@ -49,6 +50,11 @@ EMAIL = os.environ["EMAIL"]
 MDP = os.environ["EMAIL_MDP_APPLI"]
 FICHIER_VUS = Path("lots_deja_vus.json")
 vus = set(json.loads(FICHIER_VUS.read_text())) if FICHIER_VUS.exists() else set()
+# Fiches des lots envoyés par mail, lues ensuite par l'agent d'estimation de Claude
+FICHIER_ENVOYES = Path("catawiki_envoyes.json")
+envoyes = json.loads(FICHIER_ENVOYES.read_text()) if FICHIER_ENVOYES.exists() else {}
+MAINTENANT = datetime.now(timezone.utc)
+envoyes = {k: v for k, v in envoyes.items() if (v.get("fin") or "9999") >= MAINTENANT.isoformat()}
 NEXT = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 
 def norm(t):
@@ -161,6 +167,39 @@ def infos_fiche(fiche):
     pro = vendeur.get("isPro") if isinstance(vendeur.get("isPro"), bool) else None
     return prix, pays_vendeur(pp), pro
 
+def plus_long_texte(obj, cle, prof=0):
+    # Texte le plus long rangé sous une clé qui contient « cle » (ex. description)
+    meilleur = ""
+    if prof > 8:
+        return meilleur
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, str) and cle in str(k).lower() and len(v) > len(meilleur):
+                meilleur = v
+            elif isinstance(v, (dict, list)):
+                t = plus_long_texte(v, cle, prof + 1)
+                if len(t) > len(meilleur):
+                    meilleur = t
+    elif isinstance(obj, list):
+        for v in obj:
+            t = plus_long_texte(v, cle, prof + 1)
+            if len(t) > len(meilleur):
+                meilleur = t
+    return meilleur
+
+def details_fiche(fiche, page):
+    pp = ((fiche or {}).get("props") or {}).get("pageProps") or {}
+    ldd = pp.get("lotDetailsData") or {}
+    desc = plus_long_texte(ldd, "description")
+    if not desc:
+        m = re.search(r'<meta[^>]+(?:property|name)="(?:og:)?description"[^>]+content="([^"]*)"', page or "")
+        desc = htmlmod.unescape(m.group(1)) if m else ""
+    desc = re.sub(r"<[^>]+>", " ", desc)
+    fin = (pp.get("biddingBlockResponse") or {}).get("biddingEndTime")
+    fin = (datetime.fromtimestamp(fin / 1000, timezone.utc).isoformat()
+           if isinstance(fin, (int, float)) and not isinstance(fin, bool) else None)
+    return re.sub(r"\s+", " ", desc).strip()[:2500], fin
+
 def lot_autorise(pays, pro):
     if pays in PAYS_EXCLUS:
         return False
@@ -209,7 +248,7 @@ for r in RECHERCHES:
             continue  # sera vu au prochain passage
         fiches += 1
         time.sleep(random.uniform(2, 4))
-        _, fiche, _ = donnees(f"https://www.catawiki.com/fr/l/{lid}")
+        _, fiche, page = donnees(f"https://www.catawiki.com/fr/l/{lid}")
         if not fiche:
             continue
         prix, pays, pro = infos_fiche(fiche)
@@ -221,6 +260,12 @@ for r in RECHERCHES:
         print(f"   lot {lid} — offre: {prix} — pays: {pays} — pro: {pro} — {'GARDÉ' if ok else 'exclu'}")
         if ok:
             nouveaux.append((lid, titre, prix, pays, pro, r["budget_max"]))
+            description, fin = details_fiche(fiche, page)
+            envoyes[lid] = {"titre": titre, "sous_titre": lot.get("subtitle") or "",
+                            "url": f"https://www.catawiki.com/fr/l/{lid}", "offre": prix,
+                            "plafond": r["budget_max"], "recherche": r["mots_cles"],
+                            "pays": pays, "pro": pro, "fin": fin, "description": description,
+                            "envoye_le": MAINTENANT.isoformat()}
     print(f"[{r['mots_cles']}] code {code} — {len(lots)} objets, {retenus} nouveaux au bon titre")
     time.sleep(random.uniform(5, 15))
 
@@ -238,3 +283,4 @@ if nouveaux:
         s.login(EMAIL, MDP)
         s.send_message(msg)
 FICHIER_VUS.write_text(json.dumps(sorted(vus)))
+FICHIER_ENVOYES.write_text(json.dumps(envoyes, ensure_ascii=False, indent=1))
