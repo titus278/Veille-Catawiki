@@ -1,7 +1,7 @@
 name: Veille Credit Municipal
 on:
   schedule:
-    - cron: "0 5 * * *"
+    - cron: "41 4 * * *"
   workflow_dispatch:
 permissions:
   contents: write

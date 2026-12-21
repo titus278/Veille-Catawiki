@@ -2,7 +2,7 @@
 name: Veille Catawiki
 on:
   schedule:
-    - cron: "0 4 * * *"
+    - cron: "17 3 * * *"
   workflow_dispatch:
 permissions:
   contents: write
