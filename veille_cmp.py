@@ -1,6 +1,6 @@
 # veille_cmp.py — toutes les montres des prochaines ventes du Crédit Municipal de Paris (v2)
 import json, os, re, smtplib, time, random, unicodedata, html as htmlmod
-from datetime import date
+from datetime import date, datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from curl_cffi import requests
@@ -11,6 +11,7 @@ BASE = "https://www.creditmunicipal.fr/ventes-aux-encheres/catalogue-des-ventes/
 EMAIL = os.environ["EMAIL"]
 MDP = os.environ["EMAIL_MDP_APPLI"]
 FICHIER = Path("cmp_deja_vus.json")
+PASSAGE = Path("cmp_dernier_passage.txt")   # date et heure (UTC) du dernier passage réussi
 cache = json.loads(FICHIER.read_text()) if FICHIER.exists() else {}
 
 # Lots dont l'adresse commence ainsi = bijoux ou autres objets, inutile de les ouvrir
@@ -111,10 +112,12 @@ ids = sorted(set(re.findall(r"/catalogue-des-ventes/(\d{9})/", accueil)))
 ventes = [s for s in ids if date_vente(s) and date_vente(s) >= date.today()]
 print(f"Calendrier : code {code} — ventes à venir avec catalogue : {ventes}")
 diag_fait = not DIAGNOSTIC
+passage_ok = code == 200 and bool(ids)   # calendrier bien lu
 
 for sid in ventes:
     url_vente = BASE + sid + "/"
     code, page1 = charger(url_vente)
+    passage_ok = passage_ok and code == 200
     t1 = texte(page1)
     type_vente, heure = infos_calendrier(accueil, sid)
     nom_vente = type_vente or sans_suffixe(meta(page1, "og:title")) or balise(page1, "h1") or "Vente"
@@ -177,3 +180,10 @@ for sid in ventes:
     time.sleep(random.uniform(2, 4))
 
 FICHIER.write_text(json.dumps(cache, ensure_ascii=False, indent=0))
+
+# Preuve de passage, réécrite à chaque passage réussi, même sans nouvelle montre
+if passage_ok:
+    PASSAGE.write_text(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC") + "\n")
+    print(f"Passage réussi : {PASSAGE.read_text().strip()}")
+else:
+    print("Passage incomplet : calendrier ou page de vente illisible, date de passage non mise à jour")
